@@ -34,11 +34,12 @@ describe("Synthetic usage source", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     process.env = originalEnv;
     await rm(homeDir, { recursive: true, force: true });
   });
 
-  test("discovers daemon credentials globally and for Synthetic model sessions", async () => {
+  test("keeps daemon credentials global", async () => {
     process.env.PASEO_SYNTHETIC_API_KEY = "synthetic-key";
     const global = await discover({ kind: "global" });
     const session = await discover({
@@ -51,10 +52,79 @@ describe("Synthetic usage source", () => {
     expect(global).toHaveLength(1);
     expect(global[0]?.harness).toBe("Synthetic");
     expect(global[0]?.key).not.toContain("synthetic-key");
-    expect(session).toEqual(global);
+    expect(session).toEqual([]);
     await expect(
       discover({ kind: "session", provider: "opencode", model: "openai/gpt-5", env: {} }),
     ).resolves.toEqual([]);
+  });
+
+  test("isolates OpenCode sessions and model-less provider instances from daemon overrides", async () => {
+    process.env.PASEO_SYNTHETIC_API_KEY = "daemon";
+    process.env.OPENCODE_DB = "daemon.db";
+    const directory = join(homeDir, "profile", "opencode");
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      join(directory, "auth.json"),
+      JSON.stringify({ synthetic: { type: "api", key: "profile-key" } }),
+    );
+    const scope = {
+      kind: "session" as const,
+      provider: "opencode",
+      env: { XDG_DATA_HOME: dirname(directory) },
+    };
+    const [account] = await discover({ ...scope, instance: { id: "custom", label: "Custom" } });
+    expect(account.input).not.toHaveProperty("databaseOverride");
+    expect(JSON.stringify(account)).not.toContain("profile-key");
+    const agent = { ...scope, model: "synthetic/claude-sonnet" };
+    expect(await discover(agent)).toEqual([account]);
+    expect(await discover(scope)).toEqual([]);
+    expect(await discover({ ...agent, provider: "pi" })).toEqual([]);
+    expect(await discover({ ...agent, model: "openai/gpt-5" })).toEqual([]);
+    const fetchApi = vi.fn(async () => Response.json({}));
+    await fetchUsage(account.input, fetchApi);
+    expect(fetchApi).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: "Bearer profile-key" }),
+      }),
+    );
+  });
+
+  test.each([
+    ["90", "2027-01-01T00:01:30.000Z"],
+    ["Fri, 01 Jan 2027 00:05:00 GMT", "2027-01-01T00:05:00.000Z"],
+    ["-1", undefined],
+    ["invalid", undefined],
+    ["0", undefined],
+    ["Thu, 31 Dec 2026 23:59:59 GMT", undefined],
+  ])("honors future Retry-After values (%s)", async (header, retryAt) => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2027-01-01T00:00:00Z"));
+    process.env.SYNTHETIC_API_KEY = "key";
+    const [account] = await discover({ kind: "global" });
+    const report = await fetchUsage(
+      account.input,
+      async () => new Response(null, { status: 429, headers: { "Retry-After": header } }),
+    );
+    expect(report).toEqual({
+      status: "error",
+      error: "Synthetic usage request failed (HTTP 429)",
+      retryAt,
+    });
+  });
+
+  test("preserves nonnumeric credits as text and exposes plain amounts as credits", async () => {
+    process.env.SYNTHETIC_API_KEY = "key";
+    const [account] = await discover({ kind: "global" });
+    const report = (remainingCredits: string) =>
+      fetchUsage(account.input, async () =>
+        Response.json({ weeklyTokenLimit: { percentRemaining: 20, remainingCredits } }),
+      );
+    expect(await report("20")).toMatchObject({
+      balances: [{ remaining: 20, limit: null, unit: "credits" }],
+    });
+    expect(await report("unknown")).toMatchObject({
+      details: [{ value: "unknown remaining of ?" }],
+    });
   });
 
   test("prefers the Paseo environment key over the generic key", async () => {
@@ -78,7 +148,9 @@ describe("Synthetic usage source", () => {
     expect(report).toMatchObject({
       status: "available",
       windows: [{ id: "subscription", label: "Subscription", usedPct: 5 }],
-      details: [{ id: "requests", value: "5 / 100" }],
+      balances: [
+        { id: "subscription_requests", used: 5, remaining: 95, limit: 100, unit: "requests" },
+      ],
     });
   });
 
@@ -177,7 +249,7 @@ describe("Synthetic usage source", () => {
     expect(report).toMatchObject({
       status: "available",
       windows: [{ id: "weekly", usedPct: 12.5, resetsAt: null, summary: true }],
-      details: [{ id: "weekly_credits", value: "$115.50 remaining of $132.00" }],
+      balances: [{ id: "weekly_credits", remaining: 115.5, limit: 132, unit: "usd" }],
     });
   });
 
@@ -195,6 +267,7 @@ describe("Synthetic usage source", () => {
       windows: [{ id: "weekly", usedPct: 75, summary: true, resetsAt: null }],
     });
     expect(report).not.toHaveProperty("details");
+    expect(report).not.toHaveProperty("balances");
   });
 
   test("falls back to one rolling bar when weekly credits are absent", async () => {
@@ -209,7 +282,9 @@ describe("Synthetic usage source", () => {
     expect(report).toMatchObject({
       status: "available",
       windows: [{ id: "five_hour", usedPct: 25, summary: true }],
-      details: [{ id: "requests", value: "25 / 100" }],
+      balances: [
+        { id: "five_hour_requests", used: 25, remaining: 75, limit: 100, unit: "requests" },
+      ],
     });
   });
 
@@ -275,6 +350,55 @@ describe("Synthetic usage source", () => {
       status: "available",
       windows: [{ id: "weekly", usedPct: 60, resetsAt: null, summary: true }],
     });
+  });
+
+  test("never sends inactive or switched credentials, even with legacy auth present", async () => {
+    const directory = join(homeDir, ".local", "share", "opencode");
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      join(directory, "auth.json"),
+      JSON.stringify({ synthetic: { type: "api", key: "stale" } }),
+    );
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(directory, "opencode.db"));
+    try {
+      db.exec(
+        "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, active INTEGER, time_created INTEGER, value TEXT)",
+      );
+      const insert = db.prepare("INSERT INTO credential VALUES (?, 'synthetic', 0, 100, ?)");
+      for (const id of ["first", "second"])
+        insert.run(id, JSON.stringify({ type: "key", key: id }));
+      const scope = { kind: "global" as const };
+      expect(await discover(scope)).toEqual([]);
+      db.exec("UPDATE credential SET active = 1 WHERE id = 'first'");
+      const [first] = await discover(scope);
+      db.exec("UPDATE credential SET active = (id = 'second')");
+      const [second] = await discover(scope);
+      expect(second.key).not.toEqual(first.key);
+      const fetchApi = vi.fn();
+      expect(await fetchUsage(first.input, fetchApi)).toMatchObject({ status: "error" });
+      db.exec("DELETE FROM credential");
+      expect(await fetchUsage(second.input, fetchApi)).toMatchObject({ status: "error" });
+      expect(fetchApi).not.toHaveBeenCalled();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("an isolated database cannot fall back to daemon auth.json", async () => {
+    const directory = join(homeDir, ".local", "share", "opencode");
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      join(directory, "auth.json"),
+      JSON.stringify({ synthetic: { type: "api", key: "daemon" } }),
+    );
+    const accounts = await discover({
+      kind: "session",
+      provider: "opencode",
+      model: "synthetic/test",
+      env: { OPENCODE_DB: join(homeDir, "missing.db") },
+    });
+    expect(accounts).toEqual([]);
   });
 
   test("honors an absolute OpenCode database override", async () => {

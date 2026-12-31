@@ -7,8 +7,10 @@ export default function contribute(server: PluginServerContext) {
     id: "synthetic",
     label: "Synthetic",
     icon: "icon.svg",
+    providers: ["opencode"],
+    locatorEnvKeys: ["OPENCODE_DB"],
     input: inputSchema,
-    discover: (scope) => discover(scope),
+    discover,
     fetch: fetchUsage,
   });
   return () => {};

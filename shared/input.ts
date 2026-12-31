@@ -12,6 +12,8 @@ export const inputSchema = z.discriminatedUnion("store", [
       store: z.literal("opencode"),
       homeDir: z.string().min(1),
       xdgDataHome: z.string().min(1).optional(),
+      databaseOnly: z.literal(true).optional(),
+      credentialId: z.string().min(1).nullable().optional(),
       databaseOverride: z.string().min(1).optional(),
     })
     .strict(),

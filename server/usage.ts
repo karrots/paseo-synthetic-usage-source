@@ -1,12 +1,13 @@
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import {
   hashAccountKey,
   toneFromUsedPct,
   unavailable,
   type UsageAccount,
+  type UsageBalance,
   type UsageReport,
   type UsageScope,
   usedPctOf,
@@ -91,9 +92,9 @@ function isCredentialDataError(error: unknown): boolean {
   return typeof error.code === "string" && error.code.startsWith("ERR_SQLITE");
 }
 
-async function readOpenCodeKey(
+async function readOpenCodeLogin(
   input: Extract<Input, { store: "opencode" }>,
-): Promise<string | null> {
+): Promise<{ credentialId: string | null; key: string } | null> {
   const dbPath = databasePath(input);
   if (dbPath && (await fileExists(dbPath))) {
     try {
@@ -107,13 +108,18 @@ async function readOpenCodeKey(
         const row = hasCredentials
           ? db
               .prepare(
-                "SELECT value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                "SELECT id, active, value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
               )
               .get("synthetic")
           : undefined;
         if (row) {
+          // An inactive login must not revive a stale auth.json credential.
+          if (row.active !== 1) return null;
           const value = z.string().parse(row.value);
-          return openCodeKeySchema.parse(JSON.parse(value)).key;
+          return {
+            credentialId: z.string().min(1).parse(row.id),
+            key: openCodeKeySchema.parse(JSON.parse(value)).key,
+          };
         }
       } finally {
         db.close();
@@ -124,11 +130,12 @@ async function readOpenCodeKey(
     }
   }
 
+  if (input.databaseOnly) return null;
   const authPath = join(dataDirectory(input), "auth.json");
   if (!(await fileExists(authPath))) return null;
   try {
     const auth = legacyAuthSchema.parse(JSON.parse(await readFile(authPath, "utf8")));
-    return auth.synthetic?.key ?? null;
+    return auth.synthetic ? { credentialId: null, key: auth.synthetic.key } : null;
   } catch (error) {
     if (!isCredentialDataError(error)) throw error;
     throw credentialReadError(error);
@@ -155,21 +162,42 @@ function account(input: Input, harness: string): UsageAccount {
 }
 
 export async function discover(scope: UsageScope): Promise<UsageAccount[]> {
-  if (scope.kind === "session" && !scope.model?.toLowerCase().startsWith("synthetic/")) return [];
-  const envInput = environmentInput();
-  if (envInput) return [account(envInput, "Synthetic")];
+  if (scope.kind === "global") {
+    const envInput = environmentInput();
+    if (envInput) return [account(envInput, "Synthetic")];
+    return discoverOpenCode(process.env);
+  }
 
-  const lookupEnv = scope.kind === "session" ? { ...process.env, ...scope.env } : process.env;
-  const input = openCodeInput(lookupEnv);
+  if (scope.provider !== "opencode") return [];
+  // Configured provider instances can be discovered before an agent chooses a model.
+  if (scope.model ? !scope.model.toLowerCase().startsWith("synthetic/") : !scope.instance)
+    return [];
+  const env = scope.env;
+  const databaseOnly = !env.HOME && !env.USERPROFILE && !env.XDG_DATA_HOME;
+  if (databaseOnly && (!env.OPENCODE_DB || !isAbsolute(env.OPENCODE_DB))) return [];
+  return discoverOpenCode(env, databaseOnly);
+}
+
+async function discoverOpenCode(
+  env: NodeJS.ProcessEnv,
+  databaseOnly = false,
+): Promise<UsageAccount[]> {
+  const input = openCodeInput(env);
+  if (databaseOnly) input.databaseOnly = true;
   try {
-    if (!(await readOpenCodeKey(input))) return [];
+    const login = await readOpenCodeLogin(input);
+    if (!login) return [];
+    input.credentialId = login.credentialId;
   } catch {
     const dbPath = databasePath(input);
     const authPath = join(dataDirectory(input), "auth.json");
     if (
-      !(await Promise.all([dbPath ? fileExists(dbPath) : false, fileExists(authPath)])).some(
-        Boolean,
-      )
+      !(
+        await Promise.all([
+          dbPath ? fileExists(dbPath) : false,
+          !databaseOnly && fileExists(authPath),
+        ])
+      ).some(Boolean)
     )
       throw new Error("Could not locate Synthetic credentials in OpenCode");
   }
@@ -184,6 +212,17 @@ interface QuotaFetchResult {
 interface QuotaFetchFailure {
   ok: false;
   report: UsageReport;
+}
+
+function retryTime(header: string | null): string | undefined {
+  if (!header) return undefined;
+  const now = Date.now();
+  const time = /^\d+$/.test(header)
+    ? now + Number(header) * 1000
+    : header.endsWith(" GMT")
+      ? Date.parse(header)
+      : NaN;
+  return time > now && time <= 8.64e15 ? new Date(time).toISOString() : undefined;
 }
 
 async function fetchQuotas(
@@ -214,10 +253,12 @@ async function fetchQuotas(
     };
   }
   if (!response.ok) {
+    const retryAt = retryTime(response.headers.get("Retry-After"));
     return {
       ok: false,
       report: {
         status: "error",
+        ...(retryAt ? { retryAt } : {}),
         error: `Synthetic usage request failed (HTTP ${response.status})`,
       },
     };
@@ -247,10 +288,32 @@ function fullRegenerationAt(
   return Number.isFinite(fullAt) && fullAt <= 8.64e15 ? new Date(fullAt).toISOString() : null;
 }
 
+function creditBalance(remaining?: string, limit?: string): UsageBalance | null {
+  const usd = (remaining ?? limit)?.startsWith("$");
+  const pattern = usd ? /^\$\d+(?:\.\d+)?$/ : /^\d+(?:\.\d+)?$/;
+  const balance: UsageBalance = {
+    id: "weekly_credits",
+    label: "Weekly credits",
+    shortLabel: usd ? "" : "cr",
+    unit: usd ? "usd" : "credits",
+    remaining: null,
+    limit: null,
+  };
+  for (const field of ["remaining", "limit"] as const) {
+    const raw = field === "remaining" ? remaining : limit;
+    if (raw === undefined) continue;
+    const value = Number(usd ? raw.slice(1) : raw);
+    if (!pattern.test(raw) || !Number.isFinite(value)) return null;
+    balance[field] = value;
+  }
+  return balance;
+}
+
 function reportFromQuotas(quotas: z.infer<typeof quotasSchema>): UsageReport {
   const rolling = quotas.rollingFiveHourLimit;
   const subscription = quotas.subscription;
   const windows = [];
+  const balances: UsageBalance[] = [];
   const details = [];
 
   const weekly = quotas.planWeeklyLimit ?? quotas.weeklyTokenLimit;
@@ -267,16 +330,18 @@ function reportFromQuotas(quotas: z.infer<typeof quotasSchema>): UsageReport {
         summary: true,
       }),
     );
-    if (
-      !quotas.planWeeklyLimit &&
-      quotas.weeklyTokenLimit &&
-      (quotas.weeklyTokenLimit.remainingCredits || quotas.weeklyTokenLimit.maxCredits)
-    ) {
-      details.push({
-        id: "weekly_credits",
-        label: "Weekly credits",
-        value: `${quotas.weeklyTokenLimit.remainingCredits ?? "?"} remaining of ${quotas.weeklyTokenLimit.maxCredits ?? "?"}`,
-      });
+    if (!quotas.planWeeklyLimit && quotas.weeklyTokenLimit) {
+      const { remainingCredits, maxCredits } = quotas.weeklyTokenLimit;
+      if (remainingCredits || maxCredits) {
+        const balance = creditBalance(remainingCredits, maxCredits);
+        if (balance) balances.push(balance);
+        else
+          details.push({
+            id: "weekly_credits",
+            label: "Weekly credits",
+            value: `${remainingCredits ?? "?"} remaining of ${maxCredits ?? "?"}`,
+          });
+      }
     }
   } else if (rolling) {
     const requests = Math.max(0, rolling.max - rolling.remaining);
@@ -292,10 +357,14 @@ function reportFromQuotas(quotas: z.infer<typeof quotasSchema>): UsageReport {
         summary: true,
       }),
     );
-    details.push({
-      id: "requests",
+    balances.push({
+      id: "five_hour_requests",
       label: "Requests",
-      value: `${Math.round(requests * 100) / 100} / ${rolling.max}`,
+      shortLabel: "req",
+      unit: "requests",
+      used: Math.round(requests * 100) / 100,
+      remaining: rolling.remaining,
+      limit: rolling.max,
     });
   } else if (subscription) {
     const usedPct = usedPctOf(subscription.requests, subscription.limit);
@@ -310,10 +379,14 @@ function reportFromQuotas(quotas: z.infer<typeof quotasSchema>): UsageReport {
         summary: true,
       }),
     );
-    details.push({
-      id: "requests",
+    balances.push({
+      id: "subscription_requests",
       label: "Requests",
-      value: `${subscription.requests} / ${subscription.limit}`,
+      shortLabel: "req",
+      unit: "requests",
+      used: subscription.requests,
+      remaining: Math.max(0, subscription.limit - subscription.requests),
+      limit: subscription.limit,
     });
   }
   if (windows.length === 0)
@@ -325,17 +398,21 @@ function reportFromQuotas(quotas: z.infer<typeof quotasSchema>): UsageReport {
   return {
     status: "available",
     windows,
+    ...(balances.length ? { balances } : {}),
     ...(details.length > 0 ? { details } : {}),
   };
 }
 
-async function resolveKey(input: Input): Promise<string | null> {
+async function resolveKey(input: Input): Promise<string> {
   if (input.store === "environment") {
     const key = process.env[input.variable]?.trim();
     if (!key) throw new Error("Synthetic API key is no longer available in the daemon environment");
     return key;
   }
-  return readOpenCodeKey(input);
+  const login = await readOpenCodeLogin(input);
+  if (!login || input.credentialId !== login.credentialId)
+    throw new Error("Synthetic login changed or disappeared in OpenCode. Refresh usage.");
+  return login.key;
 }
 
 export async function fetchUsage(
@@ -343,14 +420,12 @@ export async function fetchUsage(
   fetchApi: typeof fetch = fetch,
 ): Promise<UsageReport> {
   const input = inputSchema.parse(rawInput);
-  let key: string | null;
+  let key: string;
   try {
     key = await resolveKey(input);
   } catch (error) {
     return { status: "error", error: error instanceof Error ? error.message : String(error) };
   }
-  if (!key)
-    return unavailable({ kind: "no_quota", detail: "Synthetic credentials are unavailable" });
   const result = await fetchQuotas(key, input, fetchApi);
   return result.ok ? reportFromQuotas(result.quotas) : result.report;
 }
