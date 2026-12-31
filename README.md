@@ -16,7 +16,7 @@ For global usage, the source checks `PASEO_SYNTHETIC_API_KEY`, then `SYNTHETIC_A
 
 For OpenCode agents using a `synthetic/` model and for configured OpenCode instances, the plugin looks up the profile’s own store using its home directory, `XDG_DATA_HOME`, and `OPENCODE_DB`. Daemon API keys apply only to global usage. A session without a usable store location returns no account.
 
-Only active Synthetic database credentials are used. Inactive entries prevent fallback to a stale legacy key. If the selected credential changes between discovery and refresh, the plugin stops the request until the next discovery.
+The plugin prefers the explicitly active Synthetic login. If none is selected, it uses the newest migrated OpenCode login with an unset active flag. Explicitly inactive entries are skipped and prevent fallback to a stale legacy key. If the selected credential changes between discovery and refresh, the plugin stops the request until the next discovery.
 
 For OpenCode credentials, the plugin reads `opencode.db` using Node's `node:sqlite` API when available and supports the legacy `auth.json` store. The OpenCode database is opened read-only. If the daemon runtime cannot load `node:sqlite`, set `PASEO_SYNTHETIC_API_KEY` in the daemon environment as a workaround.
 

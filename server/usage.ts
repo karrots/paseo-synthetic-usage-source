@@ -108,13 +108,17 @@ async function readOpenCodeLogin(
         const row = hasCredentials
           ? db
               .prepare(
-                "SELECT id, active, value FROM credential WHERE integration_id = ? ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                // OpenCode migrated v1 logins with NULL flags. Prefer an explicit selection,
+                // then the newest migrated row. Keep inactive rows last to block legacy fallback.
+                `SELECT id, active, value FROM credential WHERE integration_id = ?
+                 ORDER BY CASE WHEN active = 1 THEN 2 WHEN active IS NULL THEN 1 ELSE 0 END DESC,
+                          time_created DESC, id DESC LIMIT 1`,
               )
               .get("synthetic")
           : undefined;
         if (row) {
           // An inactive login must not revive a stale auth.json credential.
-          if (row.active !== 1) return null;
+          if (row.active !== 1 && row.active !== null) return null;
           const value = z.string().parse(row.value);
           return {
             credentialId: z.string().min(1).parse(row.id),

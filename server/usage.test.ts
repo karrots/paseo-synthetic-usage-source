@@ -352,6 +352,36 @@ describe("Synthetic usage source", () => {
     });
   });
 
+  test("uses the newest migrated OpenCode login until an explicit selection", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const path = join(homeDir, "migrated.db");
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, active INTEGER, time_created INTEGER, value TEXT)",
+      );
+      const insert = db.prepare("INSERT INTO credential VALUES (?, 'synthetic', ?, ?, ?)");
+      const value = JSON.stringify({ type: "key", key: "fixture" });
+      insert.run("old", null, 100, value);
+      insert.run("migrated", null, 200, value);
+      process.env.OPENCODE_DB = path;
+      const global = { kind: "global" as const };
+      expect(await discover(global)).toMatchObject([{ input: { credentialId: "migrated" } }]);
+      insert.run("inactive", 0, 300, value);
+      const session = {
+        kind: "session" as const,
+        provider: "opencode",
+        model: "synthetic/test",
+        env: { OPENCODE_DB: path },
+      };
+      expect(await discover(session)).toMatchObject([{ input: { credentialId: "migrated" } }]);
+      db.exec("UPDATE credential SET active = 1 WHERE id = 'old'");
+      expect(await discover(global)).toMatchObject([{ input: { credentialId: "old" } }]);
+    } finally {
+      db.close();
+    }
+  });
+
   test("never sends inactive or switched credentials, even with legacy auth present", async () => {
     const directory = join(homeDir, ".local", "share", "opencode");
     await mkdir(directory, { recursive: true });
